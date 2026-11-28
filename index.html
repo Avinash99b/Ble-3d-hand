@@ -10,10 +10,12 @@
   #wrap{width:min(100%,680px)}
   h1{font-size:18px;margin:0 0 12px;color:#7fd0ff}
   #stage{position:relative;width:100%;aspect-ratio:4/3;background:#000;border:1px solid #1f3347;border-radius:10px;overflow:hidden}
-  #stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  #stage.mirror video,#stage.mirror canvas{transform:scaleX(-1)}
   #panel{margin-top:12px;display:grid;gap:10px}
   .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
-  input[type=text]{background:#101a26;border:1px solid #28435c;color:#e6f3ff;padding:6px 8px;border-radius:6px;width:160px}
+  input[type=text],select{background:#101a26;border:1px solid #28435c;color:#e6f3ff;padding:6px 8px;border-radius:6px;width:160px}
+  select{width:auto}
   button{background:#1b6fb3;border:0;color:#fff;padding:8px 16px;border-radius:6px;font-weight:600;cursor:pointer}
   button:disabled{opacity:.5;cursor:default}
   #stat{font-family:ui-monospace,monospace;font-size:13px;color:#9fd6ff;white-space:pre-line}
@@ -23,20 +25,26 @@
 <body>
 <div id="wrap">
   <h1>ESP32 Hand Controller · BLE</h1>
-  <div id="stage"><video id="v" playsinline muted></video><canvas id="o"></canvas></div>
+  <div id="stage" class="mirror"><video id="v" playsinline muted></video><canvas id="o"></canvas></div>
   <div id="panel">
     <div class="row">
       <button id="ble">Connect ESP32 via Bluetooth</button>
       <button id="go" disabled>Start camera + tracking</button>
     </div>
     <div class="row">
+      <label>Camera
+        <select id="cam">
+          <option value="user" selected>Front / selfie</option>
+          <option value="environment">Back / rear</option>
+        </select>
+      </label>
       <label><input type="checkbox" id="fx" checked> mirror X</label>
       <label><input type="checkbox" id="fy" checked> flip Y</label>
       <label><input type="checkbox" id="fz" checked> flip Z</label>
       <small>(if the OLED hand looks mirrored / upside-down / inside-out, toggle these)</small>
     </div>
     <div id="stat">idle</div>
-    <small>Use current Chrome or Edge with Web Bluetooth support. Connect to <b>ESP32-Hand-Mirror</b> first, then start the camera. Run this page from a secure context (HTTPS or localhost; file:// may work depending on browser). The hand-tracking model is downloaded from the internet.</small>
+    <small>Use current Chrome or Edge with Web Bluetooth support. Connect to <b>ESP32-Hand-Mirror</b> first, then start the camera. Choose <b>Front</b> or <b>Back</b> camera before starting; you can also switch cameras while tracking. Run this page from a secure context (HTTPS or localhost; file:// may work depending on browser). The hand-tracking model is downloaded from the internet.</small>
   </div>
 </div>
 
@@ -54,6 +62,8 @@ const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,
 const $ = id => document.getElementById(id);
 const video = $("v"), overlay = $("o"), octx = overlay.getContext("2d");
 const goBtn = $("go"), bleBtn = $("ble"), statEl = $("stat");
+const stageEl = $("stage"), camSel = $("cam");
+let currentStream = null;
 
 // BLE UART-style service shared with the ESP32 firmware.
 const BLE_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
@@ -206,6 +216,69 @@ function drawOverlay(lm) {
 // ---------- tracking ----------
 let landmarker = null, started = false, detCount = 0, lastStat = performance.now();
 
+function selectedFacingMode() {
+  return camSel.value === "environment" ? "environment" : "user";
+}
+function updatePreviewMirror() {
+  stageEl.classList.toggle("mirror", selectedFacingMode() === "user");
+}
+function stopStream(stream) {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+}
+async function requestCameraStream(facingMode) {
+  const videoConstraints = {
+    width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 },
+    facingMode: { exact: facingMode }
+  };
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+  } catch (err) {
+    if (err.name !== "OverconstrainedError" && err.name !== "NotFoundError") throw err;
+    // Not every device exposes both facing modes; fall back to a preference.
+    return navigator.mediaDevices.getUserMedia({
+      video: { ...videoConstraints, facingMode: { ideal: facingMode } },
+      audio: false
+    });
+  }
+}
+async function startCamera() {
+  const previous = currentStream;
+  stopStream(previous); // release the current camera before opening the other one
+  currentStream = null;
+
+  const stream = await requestCameraStream(selectedFacingMode());
+  try {
+    video.srcObject = stream;
+    await video.play();
+  } catch (err) {
+    stopStream(stream);
+    throw err;
+  }
+
+  currentStream = stream;
+  overlay.width = video.videoWidth || 640;
+  overlay.height = video.videoHeight || 480;
+
+  const actualFacing = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
+  if (actualFacing === "user" || actualFacing === "environment") camSel.value = actualFacing;
+  updatePreviewMirror();
+}
+
+camSel.addEventListener("change", async () => {
+  updatePreviewMirror();
+  if (!started) return;
+  camSel.disabled = true;
+  try {
+    statEl.textContent = `switching to ${selectedFacingMode() === "user" ? "front" : "back"} camera...`;
+    await startCamera();
+  } catch (err) {
+    console.error(err);
+    statEl.textContent = "camera switch error: " + (err && err.message ? err.message : err);
+  } finally {
+    camSel.disabled = false;
+  }
+});
+
 async function createLandmarker() {
   const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
   const make = delegate => HandLandmarker.createFromOptions(fileset, {
@@ -252,14 +325,7 @@ goBtn.addEventListener("click", async () => {
     statEl.textContent = "Bluetooth connected; loading hand-tracking model...";
     landmarker = await createLandmarker();
     statEl.textContent = "starting camera...";
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 }, facingMode: "user" },
-      audio: false
-    });
-    video.srcObject = stream;
-    await video.play();
-    overlay.width = video.videoWidth || 640;
-    overlay.height = video.videoHeight || 480;
+    await startCamera();
     started = true;
     tick();
   } catch (err) {
